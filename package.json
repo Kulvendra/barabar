@@ -1,0 +1,12 @@
+{
+  "name": "barabar",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Barabar: split group expenses in rupees and settle up. Static web app on Firebase Hosting, Auth and Firestore.",
+  "scripts": {
+    "test": "node --test test/",
+    "serve": "volta run --node 20 npx -y firebase-tools@15.37.0 emulators:start --only auth,firestore,hosting",
+    "deploy": "npm test && node scripts/stamp.mjs && volta run --node 20 npx -y firebase-tools@15.37.0 deploy --only hosting,firestore:rules,auth"
+  }
+}
