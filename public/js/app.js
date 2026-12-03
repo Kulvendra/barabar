@@ -6,8 +6,8 @@ import {
 import {
   onUser, signInWithGoogle, signOutUser, PHONE_LOGIN, sendOtp, setMyName,
   createGroup, joinGroup, leaveGroup, updateGroup, addMember, renameMember, removeMember,
-  setAdmins, revokeAccess, deleteGroup,
-  addExistingUser, invitePerson, idKey, myKeys, publishSelf, lookupPerson, searchPeople, watchInvitations,
+  setAdmins, revokeAccess, deleteGroup, syncGroup,
+  addExistingUser, invitePerson, idKey, myKeys, SUPER_KEY, publishSelf, lookupPerson, searchPeople, watchInvitations,
   saveRecord, deleteRecord, watchMyGroups, watchGroup, watchGroupData,
 } from "./store.js";
 import {
@@ -15,8 +15,9 @@ import {
   CATEGORIES, categoryName, categoryId, todayISO, formatDay, formatMonth, formatWhen,
 } from "./ui.js";
 import { guessCategory } from "./categorize.js";
+import { createIds } from "./ids.js";
 
-const TABS = ["expenses", "balances", "activity"];
+const TABS = ["expenses", "balances", "ids", "activity"];
 const MAX_MEMBERS = 50;
 const RUPEE = "₹";
 
@@ -40,6 +41,7 @@ const S = {
   watching: null,
   listeners: new Set(), // open dialogs that want to refresh when data changes
   signingIn: false,
+  syncing: false,
   keys: [], // hashes of this person's own email and phone, used to find their invitations
   invites: [], // groups they have been invited to and not yet joined
   stopInvites: null,
@@ -80,7 +82,9 @@ function adminsOf(group) {
   if (group?.createdBy) return [group.createdBy];
   return (group?.uids || []).slice(0, 1);
 }
-const amAdmin = () => !!S.user && hasAccess(S.group) && adminsOf(S.group).includes(S.user.uid);
+/** The super user (see SUPER_KEY) has an admin's powers in every group they belong to. */
+const amSuper = () => !!S.user && (S.keys || []).includes(SUPER_KEY);
+const amAdmin = () => !!S.user && hasAccess(S.group) && (amSuper() || adminsOf(S.group).includes(S.user.uid));
 /** May this person change or delete this entry? Admins: any. Others: only their own. */
 const canChange = (record) => amAdmin() || (!!record.createdBy && record.createdBy === S.user?.uid);
 /** What to carry over unchanged when saving an existing entry again. */
@@ -157,6 +161,7 @@ onUser((user) => {
   S.authReady = true;
   if (changed) {
     stopGroupWatch();
+    ids.setUser(user);
     S.stopGroups?.();
     S.stopGroups = null;
     S.stopInvites?.();
@@ -284,6 +289,9 @@ async function submitMyName(form) {
 function parseRoute() {
   const m = location.pathname.match(/^\/g\/([A-Za-z0-9]{20,40})\/?$/);
   if (m) return { name: "group", gid: m[1] };
+  // A hotel link: open to anyone who has it, no sign-in.
+  const s = location.pathname.match(/^\/s\/([A-Za-z0-9]{32})\/?$/);
+  if (s) return { name: "share", token: s[1] };
   return { name: location.pathname === "/" || location.pathname === "/index.html" ? "home" : "notfound" };
 }
 function go(path) {
@@ -308,6 +316,7 @@ function stopData() {
   S.records = [];
   S.activity = [];
   S.dataReady = false;
+  ids.closeGroup();
 }
 function stopGroupWatch() {
   S.stopGroup?.();
@@ -347,6 +356,7 @@ function startGroupWatch(id) {
       // the device's own copy answers). If a listener is refused anyway, the next update to
       // the group starts it again.
       if (!S.stopData && (!meta.pending || !S.online)) {
+        ids.openGroup(id);
         S.stopData = watchGroupData(id, {
           onRecords(list) { if (S.watching === id) { S.records = list; S.dataReady = true; dataChanged(); } },
           onActivity(list) { if (S.watching === id) { S.activity = list; dataChanged(); } },
@@ -390,7 +400,8 @@ function render() {
     const chips = document.getElementById("chips")?.scrollLeft || 0;
 
     let html;
-    if (!S.authReady) html = viewLoading();
+    if (S.route.name === "share") html = ids.viewShare(S.route.token);
+    else if (!S.authReady) html = viewLoading();
     else if (!S.user) html = viewSignIn();
     else if (S.user.needsName) html = viewName();
     else if (S.route.name === "home") html = viewHome();
@@ -856,7 +867,7 @@ function viewGroup() {
   const tabLink = (id, label, ic) => `<a class="nav-item ${S.tab === id ? "active" : ""}" href="#${id}" ${S.tab === id ? 'aria-current="page"' : ""}><span class="nav-ic">${icon(ic)}</span><span class="nav-text">${label}</span></a>`;
   // Never show zeros while the expenses are still on their way.
   const body = !S.dataReady ? `<div class="center-state short"><div class="spinner" role="status" aria-label="Loading"></div></div>`
-    : S.tab === "balances" ? tabBalances(d) : S.tab === "activity" ? tabActivity() : tabExpenses(d);
+    : S.tab === "balances" ? tabBalances(d) : S.tab === "ids" ? ids.tab() : S.tab === "activity" ? tabActivity() : tabExpenses(d);
 
   return `
   <header class="topbar">
@@ -868,6 +879,7 @@ function viewGroup() {
     </div>
     <span class="grow"></span>
     ${offlinePill()}
+    <button class="icon-btn ${S.syncing ? "spinning" : ""}" data-action="sync" aria-label="Sync now" title="Sync now: get everyone's latest entries">${icon("sync")}</button>
     ${admin ? `<button class="btn tonal invite" data-action="share" aria-label="Invite people">${icon("invite")}<span class="lbl">Invite</span></button>` : ""}
     <button class="icon-btn" data-action="settings" aria-label="${admin ? "Group settings" : "Group and members"}" title="${admin ? "Group settings" : "Group and members"}">${icon(admin ? "settings" : "users")}</button>
     ${accountButton()}
@@ -877,6 +889,7 @@ function viewGroup() {
     <nav class="sidenav" aria-label="Group sections">
       ${tabLink("expenses", "Expenses", "receipt")}
       ${tabLink("balances", "Balances", "balances")}
+      ${tabLink("ids", "IDs", "badge")}
       ${tabLink("activity", "Activity", "clock")}
       <div class="nav-label">Members</div>
       <ul class="nav-members">
@@ -894,9 +907,10 @@ function viewGroup() {
   <nav class="tabbar" aria-label="Group sections">
     ${tabLink("expenses", "Expenses", "receipt")}
     ${tabLink("balances", "Balances", "balances")}
+    ${tabLink("ids", "IDs", "badge")}
     ${tabLink("activity", "Activity", "clock")}
   </nav>
-  ${S.dataReady ? `<button class="fab" data-action="add-expense" aria-label="Add expense">${icon("plus")}</button>` : ""}`;
+  ${S.dataReady && S.tab !== "ids" ? `<button class="fab" data-action="add-expense" aria-label="Add expense">${icon("plus")}</button>` : ""}`;
 }
 
 // ─────────────────────────── expenses tab ───────────────────────────
@@ -1483,10 +1497,11 @@ function openSettingsDialog() {
       <section class="set-section">
         <h3 class="section-label">Members</h3>
         <ul class="member-list" id="set-members"></ul>
-        ${admin ? `<form id="set-add" class="inline-field" novalidate>
-          ${field("Add a person by name", { name: "name", maxlength: 40 })}
-          <button class="btn tonal" type="submit">${icon("plus")}Add</button>
-        </form>
+        ${admin ? `<div id="set-add">
+          ${field("Add someone: search by name or email", { id: "set-find", type: "text", inputmode: "email", autocapitalize: "none", autocomplete: "off", spellcheck: "false", maxlength: 120 })}
+          <ul class="people" id="set-found"></ul>
+        </div>
+        <p class="fine">Start typing a name or email to see people who already use Barabar. For someone new, type their full email address and add them; they can sign in with it later.</p>
         <p class="fine">${icon("admin")} makes a member an admin. Admins can change anyone's entries, manage people and delete the group.</p>` : ""}
         <p class="form-error" id="set-error" role="alert" hidden></p>
       </section>
@@ -1510,10 +1525,15 @@ function openSettingsDialog() {
         </div>
       </section>`,
     footer: `<span class="grow"></span><button type="button" class="btn filled" data-close>Done</button>`,
-    onClose: () => S.listeners.delete(refresh),
+    onClose: () => { S.listeners.delete(refresh); clearTimeout(findTimer); },
   });
   const el = d.el;
   const listEl = el.querySelector("#set-members");
+  // The person being searched for in the "add someone" box (admins only).
+  let typed = null;
+  let findSeq = 0;
+  let findTimer = null;
+  let drawFound = () => {};
   const errEl = el.querySelector("#set-error");
   const showErr = (msg) => { errEl.textContent = msg || ""; errEl.hidden = !msg; };
 
@@ -1525,6 +1545,7 @@ function openSettingsDialog() {
     const admins = adminsOf(S.group);
     el.querySelector("[data-leave]").hidden = (S.group.uids || []).length < 2;
     if (admin) el.querySelector("#set-open").checked = S.group.open !== false;
+    drawFound();
     // Do not redraw the list while someone is typing a name in it.
     if (listEl.contains(document.activeElement) && document.activeElement.tagName === "INPUT") return;
     listEl.innerHTML = ms.map((m) => {
@@ -1556,7 +1577,7 @@ function openSettingsDialog() {
   el.querySelector("[data-export]").addEventListener("click", exportExcel);
   el.querySelector("[data-leave]").addEventListener("click", async () => {
     const admins = adminsOf(S.group);
-    if (admin && admins.length === 1) {
+    if (admins.length === 1 && admins[0] === S.user.uid) {
       return toast("You are the only admin. Make someone else an admin first, or delete the group.", { tone: "error", ms: 6000 });
     }
     if (!(await confirmDialog({
@@ -1569,6 +1590,8 @@ function openSettingsDialog() {
     const by = actor();
     const uidNow = S.user.uid;
     d.close();
+    // Take their ID back from the group first, while they can still reach it.
+    await ids.leaving(id);
     go("/");
     leaveGroup(id, { id: me.id, uid: uidNow, name: me.name }, by, admin ? admins.filter((u) => u !== uidNow) : null).catch(saveFailed);
     toast("You left the group.");
@@ -1617,19 +1640,165 @@ function openSettingsDialog() {
       confirmLabel: "Remove", danger: true,
     }))) return;
     const admins = adminsOf(S.group).filter((u) => u !== m.uid);
+    // Their shared ID goes with them (one uploaded for a name with no account is kept under the name's id).
+    if (m.uid) ids.removed(gid(), m.uid);
+    ids.removed(gid(), m.id);
     if (used) revokeAccess(gid(), m, admins, actor()).catch(saveFailed);
     else removeMember(gid(), m, actor(), admins).catch(saveFailed);
   });
-  el.querySelector("#set-add").addEventListener("submit", (e) => {
-    e.preventDefault();
-    const input = e.target.elements.name;
-    const name = input.value.trim();
-    const problem = memberNameProblem(name);
-    if (problem) return showErr(problem);
+  // ── add someone: the same search by name or email as in the New group dialog ──
+  const findEl = el.querySelector("#set-find");
+  const foundEl = el.querySelector("#set-found");
+  const full = () => members().length >= MAX_MEMBERS;
+  const placeholderFor = (key) => (key ? members().find((m) => !m.uid && m.invite === key) : null);
+
+  drawFound = () => {
+    // Leave the name box alone while it is being typed in.
+    if (foundEl.contains(document.activeElement) && document.activeElement.matches("[data-name]")) return;
+    const t = typed;
+    if (!t) { foundEl.innerHTML = ""; return; }
+    const line = (who, name, status, action = "") => `<li class="person">${who ? avatar(who) : ""}
+      <span class="who">${name ? `<span class="who-name">${esc(name)}</span>` : ""}${status}</span>${action ? `<span class="who-actions">${action}</span>` : ""}</li>`;
+    const inGroup = new Set(S.group.uids || []);
+    if (t.status === "searching") {
+      foundEl.innerHTML = line(null, "", `<span class="who-status">Searching…</span>`);
+    } else if (t.status === "suggest") {
+      const fresh = t.list.filter((u) => !inGroup.has(u.uid));
+      const rows = fresh.map((u) => line({ id: u.uid, name: u.name, photo: u.photo }, u.name,
+        `<span class="who-status ok">${icon("verified")}On Barabar</span>`,
+        `<button type="button" class="btn filled sm" data-sug="${esc(u.uid)}">${icon("plus")}Add</button>`));
+      if (!rows.length) {
+        rows.push(line(null, "", `<span class="who-status">${t.list.length ? "Everyone matching that is already in this group." : `No one on Barabar matches "${esc(t.q)}" yet. To add someone new, type their full email address.`}</span>`));
+      }
+      // Someone with no email (a child, a grandparent) can still be in the split, by name only.
+      if (!t.q.includes("@")) {
+        rows.push(line(null, "", `<span class="who-status">No email for them? They can be in the split, but cannot sign in.</span>`,
+          `<button type="button" class="btn text sm" data-byname>Add "${esc(t.q.slice(0, 40))}" by name only</button>`));
+      }
+      foundEl.innerHTML = rows.join("");
+    } else if (t.status === "checking") {
+      foundEl.innerHTML = line({ id: t.value, name: t.value }, t.value, `<span class="who-status">Checking…</span>`);
+    } else if (t.person && inGroup.has(t.person.uid)) {
+      foundEl.innerHTML = line({ id: t.person.uid, name: t.person.name, photo: t.person.photo }, t.person.name,
+        `<span class="who-id">${esc(t.value)} · </span><span class="who-status ok">${icon("done")}Already in this group</span>`);
+    } else if (t.person) {
+      foundEl.innerHTML = line({ id: t.person.uid, name: t.person.name, photo: t.person.photo }, t.person.name,
+        `<span class="who-id">${esc(t.value)} · </span><span class="who-status ok">${icon("verified")}On Barabar</span>`,
+        `<button type="button" class="btn filled sm" data-pick>${icon("plus")}Add</button>`);
+    } else if (placeholderFor(t.key)) {
+      const ph = placeholderFor(t.key);
+      foundEl.innerHTML = line(ph, ph.name,
+        `<span class="who-id">${esc(t.value)} · </span><span class="who-status wait">${icon("schedule")}Already added. They have not signed in yet.</span>`);
+    } else {
+      foundEl.innerHTML = line({ id: t.value, name: t.name || t.value }, t.value,
+        `<span class="who-status">${t.status === "offline" ? "Could not check right now. You can still add them." : "Not on Barabar yet. You can still add them."}</span>`,
+        `<input class="inp" type="text" maxlength="40" data-name value="${esc(t.name || "")}" placeholder="Their name" aria-label="Name for ${esc(t.value)}">
+         <button type="button" class="btn filled sm" data-pick>${icon("plus")}Add</button>`);
+    }
+  };
+
+  function clearFind() {
+    typed = null;
+    findSeq += 1;
+    clearTimeout(findTimer);
+    findEl.value = "";
+    foundEl.innerHTML = "";
     showErr("");
-    addMember(gid(), name, nextOrder(), actor()).done.catch(saveFailed);
-    input.value = "";
-    input.focus();
+    findEl.focus();
+  }
+
+  findEl.addEventListener("input", () => {
+    clearTimeout(findTimer);
+    showErr("");
+    const mine = ++findSeq;
+    const parsed = parseContact(findEl.value);
+    if (!parsed || parsed.kind !== "email") {
+      // Not a full address yet: suggest people who already use Barabar.
+      const q = findEl.value.trim();
+      if (q.length < 3) { typed = null; return drawFound(); }
+      if (!typed || typed.q !== q) { typed = { status: "searching", q, list: [] }; drawFound(); }
+      findTimer = setTimeout(async () => {
+        let list = [];
+        try { list = await searchPeople(q); } catch (e) { console.error(e); }
+        if (mine !== findSeq) return;
+        typed = { status: "suggest", q, list };
+        drawFound();
+      }, 220);
+      return;
+    }
+    if (typed && typed.value === parsed.value) return;
+    const t = { value: parsed.value, key: "", person: null, name: guessName(parsed.value), status: "checking" };
+    typed = t;
+    drawFound();
+    // Wait for a short pause in typing, then look the address up.
+    findTimer = setTimeout(async () => {
+      try {
+        t.key = await idKey("email", t.value);
+        t.person = await lookupPerson(t.key);
+        t.status = "";
+      } catch (e) {
+        console.error(e);
+        if (!t.key) t.key = await idKey("email", t.value).catch(() => "");
+        t.status = "offline";
+      }
+      if (mine === findSeq) drawFound();
+    }, 250);
+  });
+
+  function addFound(person, key = "") {
+    // If this address was added before they signed up, they take over that name in the group.
+    const ph = placeholderFor(key);
+    if (!ph && full()) return showErr(`A group can have up to ${MAX_MEMBERS} people.`);
+    const order = ph ? ph.order ?? 0 : nextOrder();
+    addExistingUser(gid(), { person, memberId: ph?.id || null, order, key: ph ? key : "", by: actor() }).catch(saveFailed);
+    toast(`${person.name} was added to the group.`);
+    clearFind();
+  }
+
+  function pickTyped() {
+    const t = typed;
+    if (!t || !t.value || !t.key || t.status === "checking") return;
+    if (t.person) {
+      if ((S.group.uids || []).includes(t.person.uid)) return;
+      return addFound(t.person, t.key);
+    }
+    if (placeholderFor(t.key)) return;
+    const nameEl = foundEl.querySelector("[data-name]");
+    const name = (nameEl?.value || "").trim();
+    const problem = memberNameProblem(name);
+    if (problem) { showErr(problem === "Enter a name." ? "Enter their name, so the group knows who it is." : problem); nameEl?.focus(); return; }
+    invitePerson(gid(), { name, key: t.key, order: nextOrder(), by: actor() }).done.catch(saveFailed);
+    // They are in the group now. The email only tells them, and is sent from the admin's own mail app.
+    const text = `${actor()} added you to "${S.group.name}" on Barabar, where we split expenses. Sign in with this email address to see the group: ${groupUrl()}`;
+    const email = t.value;
+    clearFind();
+    findEl.blur();
+    openExternal(`mailto:${email}?subject=${encodeURIComponent(`You've been added to "${S.group.name}" on Barabar`)}&body=${encodeURIComponent(text)}`);
+    toast(`${name} was added. Your email app has the invitation for ${email} ready to send.`, { ms: 8000 });
+  }
+
+  el.querySelector("#set-add").addEventListener("click", (e) => {
+    if (e.target.closest("[data-pick]")) return pickTyped();
+    const sug = e.target.closest("[data-sug]");
+    if (sug && typed?.status === "suggest") {
+      const u = typed.list.find((x) => x.uid === sug.dataset.sug);
+      if (u) addFound(u);
+      return;
+    }
+    if (e.target.closest("[data-byname]") && typed?.status === "suggest") {
+      const name = typed.q.slice(0, 40).trim();
+      const problem = memberNameProblem(name);
+      if (problem) return showErr(problem);
+      addMember(gid(), name, nextOrder(), actor()).done.catch(saveFailed);
+      toast(`${name} was added by name only.`);
+      clearFind();
+    }
+  });
+  // Enter in the search or name box adds the person shown.
+  el.querySelector("#set-add").addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || !e.target.matches("input")) return;
+    e.preventDefault();
+    pickTyped();
   });
   el.querySelector("#set-name").addEventListener("change", (e) => {
     const name = e.target.value.trim();
@@ -1674,6 +1843,7 @@ function openAccountDialog() {
         <div class="account-name">${esc(u.name)}</div>
         <div class="muted">${esc(u.email || u.phone)}</div>
       </div>
+      <div class="acct-id" id="acct-id">${ids.accountHtml()}</div>
       <p class="fine center">${u.email ? "Your name and photo come from your Google account." : "You signed in with your mobile number."} Friends who already know your ${u.email ? "email address" : "number"} can find you here to add you to a group.</p>`,
     footer: `<span class="grow"></span><button type="button" class="btn text" data-close>Close</button>
       <button type="button" class="btn tonal" data-signout>${icon("logout")}Sign out</button>`,
@@ -1976,7 +2146,34 @@ async function exportExcel() {
   }
 }
 
+// Everything already updates live. This is for peace of mind, and for nudging a phone
+// that has just come back from a patchy connection.
+async function syncNow() {
+  if (S.syncing || !S.group) return;
+  if (!S.online) return toast("You are offline. Your changes are saved on this device and will sync when you reconnect.", { ms: 6000 });
+  const id = gid();
+  S.syncing = true;
+  render();
+  try {
+    await Promise.race([syncGroup(id), new Promise((_, reject) => setTimeout(() => reject(new Error("sync timed out")), 15000))]);
+    toast("Everything is up to date.");
+    checkVersion();
+  } catch (e) {
+    console.error(e);
+    toast("Could not sync just now. Check your connection and try again.", { tone: "error" });
+  } finally {
+    S.syncing = false;
+    render();
+  }
+}
+
+// ID documents for hotel check-ins live in their own module.
+const ids = createIds({
+  S, render, members, membersOf, amAdmin, amSuper, plural, actor, openExternal, topbar,
+});
+
 const ACTIONS = {
+  sync: syncNow,
   "sign-in": signIn,
   "sign-out": async () => { try { await signOutUser(); } catch (e) { console.error(e); } },
   "otp-back": () => { otpConfirmation = null; S.otp = { ...S.otp, step: "phone", code: "", busy: false, error: "" }; render(); },
@@ -2068,6 +2265,53 @@ checkVersion();
 document.addEventListener("visibilitychange", () => { if (!document.hidden) checkVersion(); });
 window.addEventListener("focus", checkVersion);
 setInterval(checkVersion, 5 * 60 * 1000);
+
+// ─────────────────────────── pull down to sync (touch screens) ───────────────────────────
+// Dragging down from the very top of a group, then letting go, does the same as the Sync
+// button. The browser's own pull-to-reload is switched off in the stylesheet so the two
+// do not fight.
+const PULL_TRIGGER = 72; // how far the indicator has to come down before letting go syncs
+let pull = null;
+const pullEl = document.createElement("div");
+pullEl.className = "pull";
+pullEl.setAttribute("aria-hidden", "true");
+pullEl.innerHTML = icon("sync");
+document.body.append(pullEl);
+const setPull = (y, ready = false) => {
+  pullEl.style.transform = `translate(-50%, ${y}px)`;
+  pullEl.style.opacity = y > 0 ? String(Math.min(1, y / 40)) : "0";
+  pullEl.classList.toggle("ready", ready);
+  pullEl.firstElementChild.style.transform = `rotate(${y * 3}deg)`;
+};
+document.addEventListener("touchstart", (e) => {
+  pull = null;
+  if (e.touches.length !== 1 || window.scrollY > 0 || S.status !== "ready" || S.syncing || document.querySelector("dialog[open]")) return;
+  // Not when the finger starts on something that scrolls sideways or has its own gestures.
+  if (e.target.closest?.(".chips, input, textarea, select")) return;
+  pull = { startY: e.touches[0].clientY, startX: e.touches[0].clientX, y: 0, active: false };
+}, { passive: true });
+document.addEventListener("touchmove", (e) => {
+  if (!pull) return;
+  const dy = e.touches[0].clientY - pull.startY;
+  const dx = Math.abs(e.touches[0].clientX - pull.startX);
+  if (!pull.active) {
+    if (dy < 8 || dx > dy || window.scrollY > 0) { if (dy < -4 || dx > 12) pull = null; return; }
+    pull.active = true;
+    pullEl.classList.remove("settling");
+  }
+  pull.y = Math.max(0, Math.min(110, dy * 0.5)); // the indicator follows at half speed, up to a limit
+  setPull(pull.y, pull.y >= PULL_TRIGGER);
+}, { passive: true });
+const endPull = () => {
+  if (!pull) return;
+  const go = pull.active && pull.y >= PULL_TRIGGER;
+  pull = null;
+  pullEl.classList.add("settling");
+  setPull(0);
+  if (go) syncNow();
+};
+document.addEventListener("touchend", endPull, { passive: true });
+document.addEventListener("touchcancel", () => { pull = null; pullEl.classList.add("settling"); setPull(0); }, { passive: true });
 
 window.addEventListener("popstate", onRoute);
 window.addEventListener("hashchange", () => { onRoute(); window.scrollTo(0, 0); });

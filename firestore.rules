@@ -28,10 +28,10 @@ service cloud.firestore {
     // Groups made before roles existed have no `admins` list: their creator is the admin,
     // or failing that the first account that joined.
     function isAdmin(d) {
-      return hasAccess(d) && (
+      return hasAccess(d) && (isSuper() || (
         'admins' in d ? request.auth.uid in d.admins
           : ('createdBy' in d ? d.createdBy == request.auth.uid : d.uids[0] == request.auth.uid)
-      );
+      ));
     }
     function groupOf(groupId) {
       return get(/databases/$(database)/documents/groups/$(groupId)).data;
@@ -60,6 +60,13 @@ service cloud.firestore {
     }
     function phoneKey() {
       return hashing.sha256('tel:' + request.auth.token.phone_number).toHexString().lower();
+    }
+    // The super user: one account, known here only by the hash of its verified email
+    // address. In any group it belongs to it has an admin's powers, and it can upload an
+    // ID document on behalf of someone else (see the ID rules below).
+    function isSuper() {
+      return signedIn() && hasEmail()
+        && emailKey() == '18ca9a081f275fe143fd5928cf1059de30cd0cf9ba7975fe3348bbc258d47249';
     }
     function invitedByEmail(d) {
       return signedIn() && hasEmail() && 'invited' in d && emailKey() in d.invited;
@@ -121,6 +128,30 @@ service cloud.firestore {
         && d.owed is map && d.owed.size() >= 1 && d.owed.size() <= 60
         && d.notes is string && d.notes.size() <= 500;
     }
+    // ID documents are stored in pieces. Each piece is raw bytes and comfortably under
+    // Firestore's 1 MB document limit; a whole document is at most 5 MB.
+    function validIdDetails(d) {
+      return d.fileName is string && d.fileName.size() >= 1 && d.fileName.size() <= 120
+        && d.type in ['application/pdf', 'image/jpeg', 'image/png']
+        && d.size is int && d.size > 0 && d.size <= 5242880
+        && d.chunks is int && d.chunks >= 1 && d.chunks <= 10;
+    }
+    // A copy of an ID shared with a group. People share their own; the super user may
+    // also put one there for anyone in the group, including a name that has no account.
+    function mayShareFor(groupId, userId) {
+      return memberNow(groupId) && (userId == request.auth.uid
+        || (isSuper() && (userId in groupOf(groupId).uids || userId in groupOf(groupId).members)));
+    }
+    function validSharedId(d, userId) {
+      return d.keys().hasOnly(['uid', 'name', 'fileName', 'type', 'size', 'chunks', 'links', 'sharedAt'])
+        && d.uid == userId
+        && d.name is string && d.name.size() <= 60
+        && d.links is list && d.links.size() <= 40
+        && validIdDetails(d);
+    }
+    function validPiece(d) {
+      return d.data is bytes && d.data.size() <= 800000;
+    }
     function validActivity(d) {
       return d.keys().hasOnly(['at', 'by', 'uid', 'type', 'title', 'amount', 'extra'])
         && d.at == request.time
@@ -168,6 +199,29 @@ service cloud.firestore {
         allow delete: if isAdmin(groupOf(groupId))
           || (memberNow(groupId) && resource.data.get('createdBy', '') == request.auth.uid);
       }
+      // ID documents that members have chosen to share with this group. Each person puts
+      // their own copy here and can take it away again. Members can see who has shared;
+      // only that person and the group's admins can read the document itself.
+      match /ids/{userId} {
+        allow read: if memberNow(groupId);
+        allow create: if mayShareFor(groupId, userId) && validSharedId(request.resource.data, userId);
+        allow update: if (mayShareFor(groupId, userId) && validSharedId(request.resource.data, userId))
+          // An admin may only note which hotel links hold this copy.
+          || (isAdmin(groupOf(groupId))
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['links'])
+            && request.resource.data.links is list && request.resource.data.links.size() <= 40);
+        allow delete: if (signedIn() && userId == request.auth.uid) || isAdmin(groupOf(groupId));
+
+        match /chunks/{piece} {
+          allow read, delete: if (signedIn() && userId == request.auth.uid) || isAdmin(groupOf(groupId));
+          allow create, update: if mayShareFor(groupId, userId)
+            && request.resource.data.keys().hasOnly(['data']) && validPiece(request.resource.data);
+        }
+      }
+      // The admins' list of hotel links made for this group.
+      match /hotelLinks/{token} {
+        allow read, write: if isAdmin(groupOf(groupId));
+      }
       // The history: every entry carries the account that made it and can never be edited.
       // Entries are only ever removed when an admin deletes the whole group.
       match /activity/{activityId} {
@@ -176,6 +230,63 @@ service cloud.firestore {
         allow create: if (memberAfter(groupId) || memberNow(groupId)) && validActivity(request.resource.data);
         allow update: if false;
         allow delete: if isAdmin(groupOf(groupId));
+      }
+    }
+
+    // A person's own ID document, kept on their profile. Nobody else can read it here,
+    // except the super user, who can upload one for a person who is having trouble.
+    // `by` then says who uploaded it.
+    match /ids/{userId} {
+      allow read, delete: if signedIn() && (userId == request.auth.uid || isSuper());
+      allow create, update: if signedIn() && (userId == request.auth.uid || isSuper())
+        && request.resource.data.keys().hasOnly(['fileName', 'type', 'size', 'chunks', 'sharedWith', 'updatedAt', 'by'])
+        && (!('by' in request.resource.data) || (request.resource.data.by is string && request.resource.data.by.size() <= 60))
+        && (!('sharedWith' in request.resource.data) || (request.resource.data.sharedWith is list && request.resource.data.sharedWith.size() <= 60))
+        // The first write may only set who it is shared with (merged in when sharing).
+        && (!('fileName' in request.resource.data) || validIdDetails(request.resource.data));
+      match /chunks/{piece} {
+        allow read, delete: if signedIn() && (userId == request.auth.uid || isSuper());
+        allow create, update: if signedIn() && (userId == request.auth.uid || isSuper())
+          && request.resource.data.keys().hasOnly(['data']) && validPiece(request.resource.data);
+      }
+    }
+
+    // A hotel link: copies of chosen ID documents that anyone holding the link can open
+    // WITHOUT signing in, until it expires. The address is 32 random characters, links can
+    // never be listed, they last at most 8 days, and only a group admin can make one.
+    match /shares/{token} {
+      allow get: if request.time < resource.data.expiresAt
+        || (signedIn() && resource.data.createdBy == request.auth.uid);
+      allow list: if false;
+      allow create: if signedIn()
+        && token.matches('^[A-Za-z0-9]{32}$')
+        && request.resource.data.keys().hasOnly(['gid', 'createdBy', 'by', 'label', 'groupName', 'expiresAt', 'createdAt', 'files'])
+        && request.resource.data.createdBy == request.auth.uid
+        && isAdmin(groupOf(request.resource.data.gid))
+        && request.resource.data.expiresAt is timestamp
+        && request.resource.data.expiresAt > request.time
+        && request.resource.data.expiresAt < request.time + duration.value(8, 'd')
+        && request.resource.data.files is list && request.resource.data.files.size() >= 1 && request.resource.data.files.size() <= 60
+        && request.resource.data.label is string && request.resource.data.label.size() <= 80
+        && request.resource.data.groupName is string && request.resource.data.groupName.size() <= 80
+        && request.resource.data.by is string && request.resource.data.by.size() <= 60;
+      allow update: if false; // a link can be switched off, never extended or changed
+      allow delete: if signedIn()
+        && (resource.data.createdBy == request.auth.uid || isAdmin(groupOf(resource.data.gid)));
+
+      match /chunks/{piece} {
+        function link() {
+          return get(/databases/$(database)/documents/shares/$(token)).data;
+        }
+        allow get: if request.time < link().expiresAt;
+        allow list: if false;
+        allow create: if signedIn() && link().createdBy == request.auth.uid
+          && request.resource.data.keys().hasOnly(['uid', 'data'])
+          && request.resource.data.uid is string && validPiece(request.resource.data);
+        allow update: if false;
+        // The link's maker, a group admin, or the person whose document it is.
+        allow delete: if signedIn()
+          && (resource.data.uid == request.auth.uid || link().createdBy == request.auth.uid || isAdmin(groupOf(link().gid)));
       }
     }
 

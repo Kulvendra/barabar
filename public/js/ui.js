@@ -15,7 +15,8 @@ const ICONS = {
   clock: "history", download: "download", trash: "delete", pencil: "edit", home: "home",
   banknote: "payments", chart: "bar_chart", offline: "cloud_off", lock: "lock", unlock: "lock_open",
   spark: "add_circle", link: "link", linkOff: "link_off", info: "info",
-  admin: "shield_person", deleteForever: "delete_forever",
+  sync: "sync", admin: "shield_person",
+  badge: "badge", pdf: "picture_as_pdf", image: "image", upload: "upload_file", view: "visibility", deleteForever: "delete_forever",
   sms: "sms", mail: "mail", chat: "chat", contacts: "contacts", verified: "verified", schedule: "schedule",
   // categories
   general: "sell", food: "restaurant", groceries: "shopping_cart", transport: "directions_car",
@@ -145,6 +146,33 @@ export function toast(message, { action, tone = "", ms = 3200 } = {}) {
   timer = setTimeout(close, action ? Math.max(ms, 7000) : ms);
   return close;
 }
+
+// ───────── on-screen keyboard ─────────
+// On phones (iPhones especially) the keyboard covers the bottom of the page without the
+// page being told. The browser then slides everything up to show the field being typed
+// in, which pushes the top of a bottom sheet off the screen. So we track the part of
+// the screen that is actually visible and let the stylesheet fit sheets inside it.
+const vv = window.visualViewport;
+if (vv) {
+  let queued = false;
+  const apply = () => {
+    queued = false;
+    const root = document.documentElement;
+    root.style.setProperty("--vv-height", `${Math.round(vv.height)}px`);
+    root.style.setProperty("--vv-top", `${Math.round(vv.offsetTop)}px`);
+    root.classList.toggle("kb-open", window.innerHeight - vv.height > 120);
+  };
+  const schedule = () => { if (!queued) { queued = true; requestAnimationFrame(apply); } };
+  vv.addEventListener("resize", schedule);
+  vv.addEventListener("scroll", schedule);
+  apply();
+}
+// Keep the field being typed in visible inside a sheet once the keyboard has settled.
+document.addEventListener("focusin", (e) => {
+  const field = e.target;
+  if (!(field instanceof HTMLElement) || !field.closest(".dlg-body") || !field.matches("input, select, textarea")) return;
+  setTimeout(() => { if (document.activeElement === field) field.scrollIntoView({ block: "nearest", behavior: "smooth" }); }, 320);
+});
 
 // ───────── dialogs ─────────
 /**

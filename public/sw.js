@@ -1,9 +1,9 @@
 // Barabar service worker: lets the app open without a connection.
 // Data itself is cached by Firestore; this only caches the app's own files.
-const CACHE = "barabar-shell-v8";
+const CACHE = "barabar-shell-v12";
 const SHELL = [
-  "/", "/css/app.css", "/js/app.js", "/js/store.js", "/js/money.js", "/js/ui.js", "/js/export.js", "/js/categorize.js",
-  "/manifest.webmanifest", "/icons/icon.svg", "/icons/icon-192.png", "/fonts/material-symbols-rounded-3.woff2",
+  "/", "/css/app.css", "/js/app.js", "/js/store.js", "/js/money.js", "/js/ui.js", "/js/export.js", "/js/categorize.js", "/js/ids.js",
+  "/manifest.webmanifest", "/icons/icon.svg", "/icons/icon-192.png", "/fonts/material-symbols-rounded-5.woff2",
 ];
 const SDK = "https://www.gstatic.com/firebasejs/";
 

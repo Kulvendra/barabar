@@ -20,6 +20,8 @@ Barabar has no server of its own, so it never sends a text or an email itself.
 Whoever creates a group is its **admin**, and admins can make other members admins (the shield
 button in Group settings). A group always has at least one admin.
 
+**Super user.** One account, identified by the SHA-256 hash of its verified email (`SUPER_KEY` in `public/js/store.js`, `isSuper()` in `firestore.rules`; both must hold the same hash). In every group it belongs to it has an admin's powers. In a group's IDs tab it can upload an ID on behalf of anyone: for a member with an account the file goes to that person's profile (marked "Uploaded for you by ...", and they can replace or remove it) and is shared with the group; for a name with no account it is kept only in that group. It has no access to groups it is not in.
+
 | | Admin | Member |
 |---|---|---|
 | Add expenses and payments | yes | yes |
@@ -46,9 +48,10 @@ The category of a new expense is guessed from its description as it is typed
   - `js/store.js` — the only file that talks to Firebase (sign-in and Firestore)
   - `js/app.js` — screens, dialogs, routing
   - `js/ui.js` — icons, avatars, form fields, dialogs, snackbars
+  - `js/ids.js` — ID documents: profile section, IDs tab, hotel links, the page a hotel sees
   - `js/export.js` — Excel export (loads `vendor/exceljs.min.js` on demand)
   - `css/app.css` — Material 3 design system (colour roles, components, screens), light and dark
-  - `fonts/material-symbols-rounded-3.woff2` — icon font holding only the icons the app uses
+  - `fonts/material-symbols-rounded-5.woff2` — icon font holding only the icons the app uses
   - `sw.js` — service worker so the app opens offline. It must never answer `/__/` paths
     (Firebase's sign-in helper pages live there).
 - `firestore.rules` — database rules
@@ -69,6 +72,21 @@ globally installed CLI is pinned to Node 14 and is too old to configure sign-in.
 Opening the local app with `?emu` connects it to the emulators and exposes
 `window.__barabarTestSignIn({ sub, email, name })` for signing in without Google.
 This only works on localhost.
+
+## ID documents for hotel check-ins
+
+People can keep one ID document (PDF, JPG or PNG, up to 5 MB) on their profile. It is private
+until they share it with a group; that puts a copy where that group's admins can read it. The
+IDs tab of a group shows who has shared. Admins can open, download or share the documents, and
+can make a **hotel link**: an address with 32 random characters that anyone can open without
+signing in, holding its own copies of the chosen documents. A link lasts 6 hours to 7 days
+(the rules cap it at 8 days), can be switched off sooner, and can never be listed or extended.
+
+A person can take their ID back from a group at any time; that also deletes it from every hotel
+link made from it. Leaving a group, being removed, or deleting the group does the same.
+
+Files are stored in Firestore itself, in pieces of 700 KB (`js/store.js`, "ID documents"),
+because Cloud Storage for Firebase needs the paid plan. Code for the screens is in `js/ids.js`.
 
 ## Email-only for now; phone features are dormant
 
@@ -110,6 +128,10 @@ The project is on the free plan with no billing account.
     groups/{groupId}/activity/{id}   append-only history; each entry carries the account that made it
 
     directory/{hash}                 uid, name, photo of the person who signs in with that email or number
+    ids/{uid}                        a person's own ID document (details); pieces in ids/{uid}/chunks
+    groups/{groupId}/ids/{uid}       the copy they shared with that group; pieces in .../chunks
+    groups/{groupId}/hotelLinks/{t}  the admins' list of hotel links
+    shares/{token}                   a hotel link, readable without sign-in until it expires; pieces in .../chunks
     people/{uid}                     name, photo, search[]: hashed first letters of the name and email, for suggestions as you type
 
 Email addresses and phone numbers are never stored. Wherever one is needed (`directory` keys,

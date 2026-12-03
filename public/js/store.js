@@ -7,7 +7,8 @@ import {
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 import {
   initializeFirestore, getFirestore, persistentLocalCache, persistentMultipleTabManager, connectFirestoreEmulator,
-  doc, collection, onSnapshot, getDoc, getDocs, setDoc, writeBatch, serverTimestamp, deleteField, arrayUnion, arrayRemove,
+  doc, collection, onSnapshot, getDoc, getDocs, getDocFromServer, getDocsFromServer, waitForPendingWrites, setDoc, deleteDoc, writeBatch,
+  Bytes, Timestamp, updateDoc, serverTimestamp, deleteField, arrayUnion, arrayRemove,
   query, where, orderBy, limit,
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 
@@ -307,6 +308,14 @@ export function revokeAccess(gid, member, admins, by) {
 
 /** Delete a group and everything in it, for everyone. Admins only; needs a connection. */
 export async function deleteGroup(gid) {
+  // Shared IDs and hotel links first: they hold people's documents.
+  const links = await getDocs(collection(db, "groups", gid, "hotelLinks"));
+  for (const l of links.docs) await revokeHotelLink(gid, { token: l.id, ...l.data() }).catch(() => {});
+  const shared = await getDocs(collection(db, "groups", gid, "ids"));
+  for (const d of shared.docs) {
+    await deleteChunks(collection(db, "groups", gid, "ids", d.id, "chunks"), d.data().chunks);
+    await deleteDoc(d.ref).catch(() => {});
+  }
   for (const ref of [recordsRef(gid), activityRef(gid)]) {
     const snap = await getDocs(ref);
     for (let i = 0; i < snap.docs.length; i += 400) {
@@ -339,6 +348,20 @@ export function deleteRecord(gid, record, { by, activityType, activityTitle }) {
   batch.delete(doc(recordsRef(gid), record.id));
   addActivity(batch, gid, { by, type: activityType, title: activityTitle ?? record.title, amount: record.amount });
   return batch.commit();
+}
+
+/**
+ * Sync now: send anything still waiting on this device, then fetch the group, its entries
+ * and its history fresh from the server. The live listeners pick the results up by
+ * themselves. Rejects when there is no connection.
+ */
+export async function syncGroup(gid) {
+  await waitForPendingWrites(db);
+  await Promise.all([
+    getDocFromServer(groupRef(gid)),
+    getDocsFromServer(recordsRef(gid)),
+    getDocsFromServer(query(activityRef(gid), orderBy("at", "desc"), limit(200))),
+  ]);
 }
 
 // ─────────────────────────── finding people ───────────────────────────
@@ -468,3 +491,174 @@ export function watchGroupData(gid, { onRecords, onActivity, onError }) {
   ];
   return () => stops.forEach((stop) => stop());
 }
+
+// ─────────────────────────── ID documents ───────────────────────────
+// People keep one ID document (for hotel check-ins) on their profile. It is private until
+// they share it with a group, which puts a copy where that group's admins can read it.
+// An admin can then make a time-limited link for a hotel, which holds its own copies.
+//
+// Files are stored in the database itself, cut into pieces, because Firebase's file
+// storage needs the paid plan. Each piece stays under Firestore's 1 MB document limit.
+
+export const ID_MAX_BYTES = 5 * 1024 * 1024;
+export const ID_TYPES = { "application/pdf": "pdf", "image/jpeg": "jpg", "image/png": "png" };
+const CHUNK_BYTES = 700_000;
+const pad = (i) => String(i).padStart(3, "0");
+const chunkCount = (size) => Math.max(1, Math.ceil(size / CHUNK_BYTES));
+
+async function writeChunks(col, bytes, { prefix = "", extra = {} } = {}) {
+  const n = chunkCount(bytes.length);
+  for (let i = 0; i < n; i++) {
+    await setDoc(doc(col, prefix + pad(i)), { ...extra, data: Bytes.fromUint8Array(bytes.subarray(i * CHUNK_BYTES, (i + 1) * CHUNK_BYTES)) });
+  }
+  return n;
+}
+async function readChunks(col, n, prefix = "") {
+  const parts = await Promise.all(Array.from({ length: n }, (_, i) => getDoc(doc(col, prefix + pad(i)))));
+  if (parts.some((p) => !p.exists())) throw new Error("This document is no longer available.");
+  const arrays = parts.map((p) => p.data().data.toUint8Array());
+  const out = new Uint8Array(arrays.reduce((a, b) => a + b.length, 0));
+  let at = 0;
+  for (const a of arrays) { out.set(a, at); at += a.length; }
+  return out;
+}
+async function deleteChunks(col, n = 10, prefix = "") {
+  await Promise.all(Array.from({ length: n }, (_, i) => deleteDoc(doc(col, prefix + pad(i))).catch(() => {})));
+}
+
+/**
+ * The super user, known only by the hash of their email address (firestore.rules holds the
+ * same hash and is what actually enforces it). In any group they belong to they have an
+ * admin's powers, and they can upload an ID on behalf of someone else.
+ */
+export const SUPER_KEY = "18ca9a081f275fe143fd5928cf1059de30cd0cf9ba7975fe3348bbc258d47249";
+
+const myIdRef = (userId) => doc(db, "ids", userId);
+const groupIdRef = (gid, userId) => doc(db, "groups", gid, "ids", userId);
+const metaOf = (m) => ({ fileName: m.fileName, type: m.type, size: m.size, chunks: m.chunks });
+
+/** This person's own ID document: its details, or null when they have not uploaded one. */
+export function watchMyId(userId, onMeta, onError) {
+  return onSnapshot(myIdRef(userId), (snap) => onMeta(snap.exists() ? snap.data(opts) : null), onError);
+}
+
+/** Save (or replace) the ID on the profile. `bytes` is the whole file. Returns its details. */
+export async function saveMyId(userId, { fileName, type, bytes }, previous = null, by = "") {
+  const col = collection(db, "ids", userId, "chunks");
+  const chunks = await writeChunks(col, bytes);
+  if (previous && previous.chunks > chunks) {
+    await Promise.all(Array.from({ length: previous.chunks - chunks }, (_, k) => deleteDoc(doc(col, pad(chunks + k))).catch(() => {})));
+  }
+  const meta = { fileName: String(fileName).slice(0, 120), type, size: bytes.length, chunks };
+  // `by` is set only when the super user uploads for someone else, so the owner can see who did.
+  await setDoc(myIdRef(userId), { ...meta, sharedWith: previous?.sharedWith || [], updatedAt: serverTimestamp(), ...(by ? { by: String(by).slice(0, 60) } : {}) });
+  return meta;
+}
+/** Someone else's profile ID details (super user only), or null when they have none. */
+export async function loadIdMeta(userId) {
+  const snap = await getDocFromServer(myIdRef(userId));
+  return snap.exists() && snap.data().fileName ? snap.data() : null;
+}
+export const loadMyId = (userId, meta) => readChunks(collection(db, "ids", userId, "chunks"), meta.chunks);
+export async function removeMyId(userId, meta) {
+  await deleteChunks(collection(db, "ids", userId, "chunks"), meta.chunks);
+  await deleteDoc(myIdRef(userId));
+}
+
+/**
+ * Put a copy of this person's ID where the admins of one group can read it. `profile` is
+ * false for a name that has no account (and so no profile): the copy lives only in the group.
+ */
+export async function shareIdWithGroup(gid, userId, name, meta, bytes, { profile = true } = {}) {
+  const before = await getDoc(groupIdRef(gid, userId)).catch(() => null);
+  const col = collection(db, "groups", gid, "ids", userId, "chunks");
+  const chunks = await writeChunks(col, bytes);
+  const old = before?.exists() ? before.data() : null;
+  if (old && old.chunks > chunks) {
+    await Promise.all(Array.from({ length: old.chunks - chunks }, (_, k) => deleteDoc(doc(col, pad(chunks + k))).catch(() => {})));
+  }
+  await setDoc(groupIdRef(gid, userId), { uid: userId, name: String(name).slice(0, 60), ...metaOf({ ...meta, chunks }), links: old?.links || [], sharedAt: serverTimestamp() });
+  if (profile) await setDoc(myIdRef(userId), { sharedWith: arrayUnion(gid) }, { merge: true }).catch(() => {});
+}
+
+/**
+ * Take this person's ID back from a group. Also removes it from any hotel links that were
+ * made from it, so withdrawing really withdraws. `byOwner` is false when an admin does it.
+ */
+export async function unshareIdFromGroup(gid, userId, byOwner = true) {
+  const snap = await getDoc(groupIdRef(gid, userId)).catch(() => null);
+  if (snap?.exists()) {
+    const d = snap.data();
+    for (const token of d.links || []) await deleteChunks(collection(db, "shares", token, "chunks"), 10, `${userId}_`);
+    await deleteChunks(collection(db, "groups", gid, "ids", userId, "chunks"), d.chunks);
+    await deleteDoc(groupIdRef(gid, userId));
+  }
+  if (byOwner) await setDoc(myIdRef(userId), { sharedWith: arrayRemove(gid) }, { merge: true }).catch(() => {});
+}
+
+/** Who in a group has shared an ID (details only; the files are read separately, by admins). */
+export function watchGroupIds(gid, onList, onError) {
+  return onSnapshot(collection(db, "groups", gid, "ids"), (snap) => onList(snap.docs.map((d) => ({ ...d.data(opts), uid: d.id }))), onError);
+}
+export const loadGroupId = (gid, meta) => readChunks(collection(db, "groups", gid, "ids", meta.uid, "chunks"), meta.chunks);
+
+/** The hotel links made for a group. Admins only. */
+export function watchHotelLinks(gid, onList, onError) {
+  return onSnapshot(collection(db, "groups", gid, "hotelLinks"), (snap) => onList(snap.docs.map((d) => {
+    const data = d.data(opts);
+    return { token: d.id, ...data, expiresMs: millis(data.expiresAt) ?? 0, createdMs: millis(data.createdAt) ?? Date.now() };
+  })), onError);
+}
+
+/**
+ * Make a link a hotel can open without signing in. It carries its own copies of the chosen
+ * documents and stops working at `hours` from now. `files` is [{ uid, name, fileName, type, size, bytes }].
+ */
+export async function createHotelLink(gid, { label, groupName, hours, files, by }, onProgress = () => {}) {
+  const token = newId(32);
+  const expiresAt = Timestamp.fromMillis(Date.now() + hours * 3_600_000);
+  const list = files.map((f) => ({ uid: f.uid, name: String(f.name).slice(0, 60), fileName: f.fileName, type: f.type, size: f.size, chunks: chunkCount(f.bytes.length) }));
+  await setDoc(doc(db, "shares", token), {
+    gid, createdBy: uid(), by: String(by).slice(0, 60), label: String(label || "").slice(0, 80), groupName: String(groupName).slice(0, 80),
+    expiresAt, createdAt: serverTimestamp(), files: list,
+  });
+  try {
+    let done = 0;
+    for (const f of files) {
+      await writeChunks(collection(db, "shares", token, "chunks"), f.bytes, { prefix: `${f.uid}_`, extra: { uid: f.uid } });
+      onProgress(++done, files.length);
+    }
+    await setDoc(doc(db, "groups", gid, "hotelLinks", token), {
+      label: String(label || "").slice(0, 80), by: String(by).slice(0, 60), expiresAt, createdAt: serverTimestamp(),
+      files: list.map((f) => ({ uid: f.uid, name: f.name, chunks: f.chunks })),
+    });
+    // Remember on each person's shared copy which links hold it, so they can pull it back.
+    await Promise.all(files.map((f) => updateDoc(groupIdRef(gid, f.uid), { links: arrayUnion(token) }).catch(() => {})));
+  } catch (e) {
+    await revokeHotelLink(gid, { token, files: list }).catch(() => {});
+    throw e;
+  }
+  return { token, expiresMs: expiresAt.toMillis() };
+}
+
+/** Switch a hotel link off and delete the copies it holds. */
+export async function revokeHotelLink(gid, link) {
+  const col = collection(db, "shares", link.token, "chunks");
+  for (const f of link.files || []) await deleteChunks(col, f.chunks || 10, `${f.uid}_`);
+  await deleteDoc(doc(db, "shares", link.token)).catch(() => {});
+  await deleteDoc(doc(db, "groups", gid, "hotelLinks", link.token)).catch(() => {});
+}
+
+/** What a hotel sees: the link's details, or null when it has expired or been switched off. */
+export async function loadShare(token) {
+  try {
+    const snap = await getDocFromServer(doc(db, "shares", token));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    return { ...d, expiresMs: millis(d.expiresAt) ?? 0 };
+  } catch (e) {
+    if (e?.code === "permission-denied") return null; // expired
+    throw e;
+  }
+}
+export const loadShareFile = (token, f) => readChunks(collection(db, "shares", token, "chunks"), f.chunks, `${f.uid}_`);
